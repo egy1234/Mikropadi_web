@@ -76,3 +76,17 @@ In the Firebase Console, enable Email/Password under Authentication and create a
 The admin dashboard requires a trusted Firebase custom claim (`admin: true`); assign it only through a trusted server or the Firebase Admin SDK. The role switch on the sign-in screen checks this claim, and the admin dashboard sends non-admin accounts back to the farmer dashboard. These browser redirects are for navigation only: configure Firestore Security Rules to enforce which users and devices may read or write `sensor_data/current` and `device_controls/current`. Never enable public write access.
 
 The manual pump button is shown only when a user is signed in and the sensor document reports `mode: "Manual"`. It sets `pump_command: true` in `device_controls/current`. Firebase Web App configuration is visible to browsers by design; Firestore Rules, not a hidden web API key, must enforce access.
+
+### Deploying with Docker Compose
+
+On the VPS, install Docker Engine with the Compose plugin, clone this repository, and create `.env` from `.env.example`. Set a production `APP_KEY`, `APP_URL`, and all six `VITE_FIREBASE_*` values before building. The Firebase Web App values are compiled into the public frontend assets; never put service-account credentials in those values.
+
+Start the application with:
+
+```sh
+docker compose up -d --build
+```
+
+The Compose setup runs PHP-FPM behind Nginx on port 80, builds the frontend with Vite, and stores the SQLite database and Laravel storage in the persistent `app_storage` volume. Pending migrations run when the app container starts. Configure HTTPS for your domain with a reverse proxy or TLS termination on the VPS before using the site in production.
+
+The `.env` file and `serviceAccountKey.json` are excluded from the Docker build context. Keep them out of the Git repository, and do not remove the persistent volume when updating the app.
