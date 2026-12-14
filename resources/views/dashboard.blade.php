@@ -4,6 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="theme-color" content="#1F4B2C">
+    <link rel="icon" type="image/png" href="{{ asset('padi_mikro.png') }}">
     <title>PADI-MIKRO | Dashboard</title>
     <meta name="description" content="Dashboard pemantauan kelembapan dan suhu lahan PADI-MIKRO.">
     @fonts
@@ -15,7 +16,7 @@
         <aside class="sidebar bg-[#1F4B2C] text-white" id="sidebar" aria-label="Navigasi utama">
             <a class="brand text-white" href="{{ route('farmer.dashboard') }}" aria-label="PADI-MIKRO, dashboard petani">
                 <span class="brand-mark" aria-hidden="true">
-                    <i class="bi bi-flower1" aria-hidden="true"></i>
+                    <img src="{{ asset('padi_mikro.png') }}" alt="" class="size-7 object-contain">
                 </span>
                 <span class="brand-copy"><strong>PADI<span>-MIKRO</span></strong><small>SMART FARMING</small></span>
             </a>
@@ -85,6 +86,13 @@
                 </div>
             </header>
 
+            <div class="water-alert-shell" id="water-alert-shell" hidden>
+                <div class="water-alert" id="water-alert" role="status" aria-live="polite">
+                    <i class="bi bi-exclamation-triangle-fill" aria-hidden="true"></i>
+                    <span id="water-alert-message"></span>
+                </div>
+            </div>
+
             <div class="dashboard-content" id="dashboard" data-page-view="dashboard">
                 <section class="page-heading" aria-labelledby="page-title">
                     <div>
@@ -92,9 +100,18 @@
                         <h1 class="text-2xl sm:text-3xl font-extrabold text-[#1F4B2C] tracking-tight" id="page-title"><span class="page-title-main" id="page-title-main">Dashboard</span> <span class="text-[#4D7111]" id="page-title-suffix">PADI-MIKRO</span></h1>
                         <p class="text-xs text-slate-500 mt-1">Pantau kondisi lahan dan kendali irigasi dalam satu tempat.</p>
                     </div>
-                    <div class="date-chip bg-white border border-slate-200 text-[#1F4B2C] rounded-xl shadow-xs">
-                        <i class="bi bi-calendar3" aria-hidden="true"></i>
-                        <span id="current-date">Hari ini</span>
+                    <div class="page-heading-actions">
+                        <div class="notification-control">
+                            <button class="button button--outline button--small notification-button" id="enable-notifications" type="button" aria-describedby="notification-help" aria-pressed="false">
+                                <i class="bi bi-bell" aria-hidden="true"></i>
+                                <span>Aktifkan notifikasi</span>
+                            </button>
+                            <span class="notification-help" id="notification-help">Notifikasi sistem hanya saat tab dashboard terbuka.</span>
+                        </div>
+                        <div class="date-chip bg-white border border-slate-200 text-[#1F4B2C] rounded-xl shadow-xs">
+                            <i class="bi bi-calendar3" aria-hidden="true"></i>
+                            <span id="current-date">Hari ini</span>
+                        </div>
                     </div>
                 </section>
 
@@ -291,7 +308,7 @@
                 </section>
 
                 <footer class="dashboard-footer" data-dashboard-section="dashboard" aria-label="Footer dashboard">
-                    <span><span class="footer-leaf" aria-hidden="true"><i class="bi bi-flower1"></i></span> Menumbuhkan pertanian yang lebih cerdas.</span>
+                    <span><span class="footer-leaf" aria-hidden="true"><img src="{{ asset('padi_mikro.png') }}" alt="" class="size-4 object-contain"></span> Menumbuhkan pertanian yang lebih cerdas.</span>
                     <span>Data diperbarui: <strong id="last-updated">Belum ada data</strong></span>
                 </footer>
             </div>
@@ -375,7 +392,7 @@
         <form class="login-form" id="login-form">
             <button class="dialog-close" id="close-login" type="button" aria-label="Tutup"><i class="bi bi-x-lg" aria-hidden="true"></i></button>
             <div class="dialog-brand-mark" aria-hidden="true">
-                <i class="bi bi-flower1" aria-hidden="true"></i>
+                <img src="{{ asset('padi_mikro.png') }}" alt="" class="size-7 object-contain">
             </div>
             <span class="panel-overline">SELAMAT DATANG KEMBALI</span>
             <h2 id="login-title">Login ke akunmu</h2>
@@ -400,16 +417,5 @@
         <span class="toast-message" id="toast-message"></span>
         <button class="toast-dismiss" id="toast-dismiss" type="button" aria-label="Tutup notifikasi"><i class="bi bi-x-lg" aria-hidden="true"></i></button>
     </div>
-    <dialog class="danger-modal" id="danger-modal" aria-labelledby="danger-modal-title" aria-describedby="danger-modal-message">
-        <div class="danger-modal-card">
-            <div class="danger-modal-icon" aria-hidden="true">
-                <i class="bi bi-exclamation-triangle-fill" aria-hidden="true"></i>
-            </div>
-            <span class="danger-modal-kicker">PERINGATAN LAHAN</span>
-            <h2 id="danger-modal-title">Bahaya kekeringan</h2>
-            <p id="danger-modal-message"></p>
-            <button class="danger-modal-action" id="danger-modal-dismiss" type="button">Mengerti</button>
-        </div>
-    </dialog>
 </body>
 </html>

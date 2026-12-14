@@ -1,5 +1,14 @@
 import { firebaseConfig } from './firebase-config';
-import { getCurrentLandStatus, getSensorStatus, getSoilCondition } from './sensor-data';
+import {
+    getCurrentLandStatus,
+    getModeLabel,
+    getSensorStatus,
+    getSoilCondition,
+    getWaterLevelStatus,
+    normalizeMode,
+    parseSensorTimestamp,
+    SENSOR_OFFLINE_THRESHOLD_MS,
+} from './sensor-data';
 
 const elements = {
     alert: document.querySelector('#firebase-alert'),
@@ -53,6 +62,7 @@ const elements = {
     sensorChartRefresh: document.querySelector('#sensor-chart-refresh'),
     sensorChartStatus: document.querySelector('#sensor-chart-status'),
     sensorChartTabs: document.querySelector('#sensor-chart-tabs'),
+    enableNotifications: document.querySelector('#enable-notifications'),
     settingsAccessNote: document.querySelector('#settings-access-note'),
     settingsForm: document.querySelector('#settings-form'),
     settingsNavLink: document.querySelector('#settings-nav-link'),
@@ -73,15 +83,19 @@ const elements = {
     waterPercent: document.querySelector('#water-percent-value'),
     waterMeter: document.querySelector('#water-meter'),
     waterLevelFill: document.querySelector('#water-level-fill'),
+    waterAlertShell: document.querySelector('#water-alert-shell'),
+    waterAlert: document.querySelector('#water-alert'),
+    waterAlertMessage: document.querySelector('#water-alert-message'),
     toast: document.querySelector('#toast'),
     toastIcon: document.querySelector('#toast-icon'),
     toastMessage: document.querySelector('#toast-message'),
     toastDismiss: document.querySelector('#toast-dismiss'),
-    dangerModal: document.querySelector('#danger-modal'),
-    dangerModalMessage: document.querySelector('#danger-modal-message'),
-    dangerModalDismiss: document.querySelector('#danger-modal-dismiss'),
     menuButton: document.querySelector('#mobile-menu-button'),
 };
+
+if (elements.modeToggle) {
+    elements.modeToggle.disabled = true;
+}
 
 let auth = null;
 let db = null;
@@ -93,11 +107,29 @@ let currentUserIsAdmin = false;
 let currentMode = null;
 let currentPumpState = null;
 let isSendingPumpCommand = false;
+let pendingDeviceCommand = null;
+let controlCommandSequence = 0;
+let currentWaterPercent = null;
+let currentWaterStatus = null;
+const pendingControlTimings = new Map();
+let latestSensorTimestamp = null;
+let hasSensorDocument = false;
+let isDeviceOnline = false;
+let sensorListenerFailed = false;
+let stopSensorListener = null;
+let sensorFreshnessInterval = null;
 let toastTimeout = null;
 let toastQueue = [];
+let browserNotificationsEnabled = false;
 let authStateVersion = 0;
 let previousStatus = null;
-let previousWaterLow = false;
+let currentLandStatus = null;
+let currentLandSoilMoisture = null;
+let lastLandNotificationAt = 0;
+let pendingLandNotification = null;
+let pendingLandNotificationTimeout = null;
+let offlineNotificationSent = false;
+let lastOfflineNotificationAt = 0;
 let currentPage = 'dashboard';
 let historyLoaded = false;
 let historyLoading = false;
@@ -107,6 +139,23 @@ let sensorChartRecords = [];
 let sensorChartLoaded = false;
 let sensorChartLoading = false;
 let currentChartMetric = 'soilPersen';
+
+const CONTROL_TIMING_TIMEOUT_MS = 60_000;
+const DEVICE_CONTROL_TIMEOUT_MS = 20_000;
+const LAND_NOTIFICATION_COOLDOWN_MS = 60_000;
+const OFFLINE_NOTIFICATION_THRESHOLD_MS = 60_000;
+const OFFLINE_NOTIFICATION_COOLDOWN_MS = 60_000;
+
+const landStatusSeverity = {
+    AMAN: 0,
+    WASPADA: 1,
+    KERING: 2,
+};
+const waterStatusSeverity = {
+    normal: 0,
+    low: 1,
+    empty: 2,
+};
 
 const sensorChartMetrics = {
     soilPersen: {
@@ -160,7 +209,7 @@ function setConnection(text, state) {
 }
 
 function displayNextToast() {
-    if ((!elements.toast.hidden && !elements.toast.classList.contains('toast--leaving')) || elements.dangerModal.open) {
+    if (!elements.toast.hidden && !elements.toast.classList.contains('toast--leaving')) {
         return;
     }
 
@@ -197,7 +246,7 @@ function showToast(message, type = 'success') {
         type: ['success', 'warning', 'water', 'error'].includes(toastType) ? toastType : 'success',
     });
 
-    if (elements.toast.hidden && !elements.dangerModal.open) {
+    if (elements.toast.hidden) {
         displayNextToast();
     }
 }
@@ -208,46 +257,384 @@ function dismissToast() {
     window.setTimeout(displayNextToast, 220);
 }
 
-function showDangerModal(message) {
-    elements.dangerModalMessage.textContent = message;
-    if (!elements.dangerModal.open) {
-        elements.dangerModal.showModal();
-    }
-    elements.dangerModalDismiss.focus();
-}
-
-function notifyLandStatusChange(currentStatus, soilMoisture) {
-    if (currentStatus === null) {
-        return;
-    }
-
-    if (previousStatus !== null && currentStatus !== previousStatus) {
-        if (currentStatus === 'KERING') {
-            showDangerModal(`🚨 BAHAYA KEKERINGAN! Kelembapan tanah mencapai ${formatNumber(soilMoisture)}%. Segera lakukan pengairan!`);
-        } else if (currentStatus === 'WASPADA') {
-            showToast('⚠️ Peringatan Dini: Kelembapan tanah mulai menurun.', 'warning');
-        } else if (currentStatus === 'AMAN') {
-            showToast('✅ Lahan Kembali Aman.', 'success');
+function notifyUser(message, type = 'warning', title = 'PADI-MIKRO') {
+    if (browserNotificationsEnabled
+        && typeof window.Notification === 'function'
+        && window.Notification.permission === 'granted') {
+        try {
+            const notification = new window.Notification(title, {
+                body: message,
+                tag: 'padi-mikro-alert',
+            });
+            notification.onclick = () => {
+                window.focus();
+                notification.close();
+            };
+            return;
+        } catch (error) {
+            console.error('Browser notification could not be displayed:', error);
         }
     }
 
-    previousStatus = currentStatus;
+    showToast(message, type);
 }
 
-function setDeviceConnected(connected) {
-    elements.deviceStatus.textContent = connected ? 'Terhubung' : 'Menunggu koneksi';
-    elements.sidebarDeviceStatus.textContent = connected ? 'Terhubung' : 'Menunggu koneksi';
+function updateNotificationButton(enabled) {
+    browserNotificationsEnabled = enabled;
+    elements.enableNotifications.disabled = false;
+    elements.enableNotifications.setAttribute('aria-pressed', String(enabled));
+    elements.enableNotifications.querySelector('span').textContent = enabled
+        ? 'Notifikasi aktif'
+        : 'Aktifkan notifikasi';
+}
+
+async function requestBrowserNotifications() {
+    if (browserNotificationsEnabled) {
+        updateNotificationButton(false);
+        showToast('Notifikasi sistem dinonaktifkan untuk sesi ini.', 'success');
+        return;
+    }
+
+    if (typeof window.Notification !== 'function') {
+        showToast('Browser tidak mendukung notifikasi sistem. Peringatan tetap tampil sebagai toast.', 'warning');
+        return;
+    }
+
+    elements.enableNotifications.disabled = true;
+    try {
+        const permission = await window.Notification.requestPermission();
+        if (permission === 'granted') {
+            updateNotificationButton(true);
+            showToast('Notifikasi sistem aktif. Peringatan hanya diproses saat tab dashboard terbuka.', 'success');
+        } else {
+            updateNotificationButton(false);
+            showToast('Izin notifikasi tidak diberikan. Peringatan tetap tampil sebagai toast.', 'warning');
+        }
+    } catch (error) {
+        console.error('Browser notification permission request failed:', error);
+        updateNotificationButton(false);
+        showToast('Izin notifikasi gagal diminta. Peringatan tetap tampil sebagai toast.', 'warning');
+    }
+}
+
+function cancelPendingLandNotification() {
+    if (pendingLandNotificationTimeout !== null) {
+        window.clearTimeout(pendingLandNotificationTimeout);
+        pendingLandNotificationTimeout = null;
+    }
+    pendingLandNotification = null;
+}
+
+function publishPendingLandNotification() {
+    pendingLandNotificationTimeout = null;
+    const pending = pendingLandNotification;
+    pendingLandNotification = null;
+
+    if (!pending
+        || currentLandStatus === null
+        || landStatusSeverity[currentLandStatus] <= pending.baselineSeverity) {
+        return;
+    }
+
+    const message = currentLandStatus === 'KERING'
+        ? `Bahaya kekeringan! Kelembapan tanah ${formatNumber(currentLandSoilMoisture)}%. Segera lakukan pengairan.`
+        : 'Kondisi lahan memburuk menjadi waspada. Pantau kelembapan dan siapkan penyiraman.';
+    notifyUser(message, 'warning', 'Status lahan memburuk');
+    lastLandNotificationAt = Date.now();
+}
+
+function queueLandNotification(baselineSeverity) {
+    if (pendingLandNotification) {
+        pendingLandNotification.baselineSeverity = Math.min(
+            pendingLandNotification.baselineSeverity,
+            baselineSeverity,
+        );
+    } else {
+        pendingLandNotification = { baselineSeverity };
+    }
+
+    if (pendingLandNotificationTimeout !== null) {
+        return;
+    }
+
+    const cooldownRemaining = Math.max(
+        0,
+        LAND_NOTIFICATION_COOLDOWN_MS - (Date.now() - lastLandNotificationAt),
+    );
+    if (cooldownRemaining === 0) {
+        publishPendingLandNotification();
+        return;
+    }
+
+    pendingLandNotificationTimeout = window.setTimeout(
+        publishPendingLandNotification,
+        cooldownRemaining,
+    );
+}
+
+function notifyLandStatusChange(currentStatus, soilMoisture) {
+    const severity = landStatusSeverity[currentStatus];
+    if (severity === undefined) {
+        return;
+    }
+
+    const previousSeverity = previousStatus === null
+        ? null
+        : landStatusSeverity[previousStatus];
+    previousStatus = currentStatus;
+    currentLandStatus = currentStatus;
+    currentLandSoilMoisture = soilMoisture;
+
+    if (previousSeverity === null) {
+        if (currentStatus === 'KERING') {
+            queueLandNotification(-1);
+        }
+        return;
+    }
+
+    if (severity > previousSeverity) {
+        queueLandNotification(previousSeverity);
+        return;
+    }
+
+    if (pendingLandNotification && severity <= pendingLandNotification.baselineSeverity) {
+        cancelPendingLandNotification();
+    }
+}
+
+function notifyWaterStatusChange(previousStatus, nextStatus, waterPercent) {
+    const nextSeverity = waterStatusSeverity[nextStatus];
+    const previousSeverity = previousStatus === null ? null : waterStatusSeverity[previousStatus];
+
+    if (previousSeverity === null) {
+        return;
+    }
+
+    if (nextSeverity > previousSeverity) {
+        const message = nextStatus === 'empty'
+            ? `Air tandon habis (${formatNumber(waterPercent)}%). Segera isi ulang.`
+            : `Air tandon menipis (${formatNumber(waterPercent)}%). Segera isi ulang.`;
+        notifyUser(message, 'water', 'Persediaan air menurun');
+    } else if (nextSeverity < previousSeverity) {
+        notifyUser(
+            `Persediaan air mulai terisi kembali (${formatNumber(waterPercent)}%).`,
+            'success',
+            'Persediaan air membaik',
+        );
+    }
+}
+
+function renderWaterAlert() {
+    const hasWaterAlert = currentWaterStatus === 'low' || currentWaterStatus === 'empty';
+    elements.waterAlertShell.hidden = !hasWaterAlert;
+    elements.waterAlert.classList.toggle('water-alert--empty', currentWaterStatus === 'empty');
+
+    if (!hasWaterAlert) {
+        return;
+    }
+
+    elements.waterAlertMessage.textContent = currentWaterStatus === 'empty'
+        ? 'Air tandon habis. Segera isi ulang.'
+        : 'Air tandon menipis. Normal kembali setelah mencapai 15%.';
+}
+
+function setDeviceConnected(connected, message = connected ? 'Terhubung' : 'Menunggu koneksi') {
+    elements.deviceStatus.textContent = message;
+    elements.sidebarDeviceStatus.textContent = message;
     elements.deviceDot.classList.toggle('device-dot--online', connected);
     elements.sidebarDeviceDot.classList.toggle('device-dot--online', connected);
 }
 
-function normalizeMode(value) {
-    const mode = String(value ?? 'OTOMATIS').trim().toUpperCase();
+function renderSensorFreshness() {
+    if (sensorListenerFailed) return;
 
-    if (['MANUAL', 'MANUAL MODE'].includes(mode)) return 'manual';
-    if (['AUTO', 'AUTOMATIC', 'OTOMATIS', 'AUTO MODE'].includes(mode)) return 'automatic';
+    if (!hasSensorDocument) {
+        isDeviceOnline = false;
+        renderMode();
+        return;
+    }
 
-    return null;
+    if (!latestSensorTimestamp) {
+        isDeviceOnline = false;
+        offlineNotificationSent = false;
+        setConnection('Waktu data sensor tidak tersedia', 'waiting');
+        setDeviceConnected(false, 'Waktu data tidak tersedia');
+        elements.lastUpdated.textContent = 'Waktu data tidak tersedia';
+        renderMode();
+        return;
+    }
+
+    const ageMs = Date.now() - latestSensorTimestamp.getTime();
+    const ageSeconds = Math.max(0, Math.floor(ageMs / 1000));
+    isDeviceOnline = ageMs <= SENSOR_OFFLINE_THRESHOLD_MS;
+
+    if (isDeviceOnline) {
+        offlineNotificationSent = false;
+        setConnection('Terhubung · Live', 'online');
+        setDeviceConnected(true);
+        elements.lastUpdated.textContent = new Intl.DateTimeFormat('id-ID', {
+            dateStyle: 'medium',
+            timeStyle: 'short',
+        }).format(latestSensorTimestamp);
+    } else {
+        const lastSeen = `data terakhir ${ageSeconds} detik lalu`;
+        setConnection(`Offline · ${lastSeen}`, 'waiting');
+        setDeviceConnected(false, `Offline · ${ageSeconds} detik lalu`);
+        elements.lastUpdated.textContent = `Data terakhir ${ageSeconds} detik lalu`;
+
+        const cooldownElapsed = Date.now() - lastOfflineNotificationAt >= OFFLINE_NOTIFICATION_COOLDOWN_MS;
+        if (ageMs > OFFLINE_NOTIFICATION_THRESHOLD_MS && !offlineNotificationSent && cooldownElapsed) {
+            notifyUser(
+                `Tidak ada pembaruan sensor selama ${ageSeconds} detik.`,
+                'warning',
+                'Alat offline',
+            );
+            lastOfflineNotificationAt = Date.now();
+            offlineNotificationSent = true;
+        }
+    }
+
+    renderMode();
+}
+
+function stopSensorFeed() {
+    stopSensorListener?.();
+    stopSensorListener = null;
+    cancelPendingLandNotification();
+    if (pendingDeviceCommand) {
+        resolveDeviceCommand(pendingDeviceCommand, 'failed');
+    }
+
+    if (sensorFreshnessInterval !== null) {
+        window.clearInterval(sensorFreshnessInterval);
+        sensorFreshnessInterval = null;
+    }
+}
+
+function startControlTiming(control, target, previousValue) {
+    const previousTiming = pendingControlTimings.get(control);
+    if (previousTiming) {
+        window.clearTimeout(previousTiming.timeoutId);
+    }
+
+    const startedAt = performance.now();
+    const timeoutId = window.setTimeout(() => {
+        const pendingTiming = pendingControlTimings.get(control);
+        if (!pendingTiming || pendingTiming.startedAt !== startedAt) return;
+
+        pendingControlTimings.delete(control);
+        console.info(`[IoT diagnostic] ${control} belum dikonfirmasi sensor_data`, {
+            target,
+            timeoutMs: CONTROL_TIMING_TIMEOUT_MS,
+        });
+    }, CONTROL_TIMING_TIMEOUT_MS);
+
+    pendingControlTimings.set(control, {
+        target,
+        previousValue,
+        startedAt,
+        timeoutId,
+    });
+
+    return startedAt;
+}
+
+function logControlWriteDuration(control, startedAt, target, succeeded) {
+    console.info(`[IoT diagnostic] setDoc ${control} ${succeeded ? 'berhasil' : 'gagal'}`, {
+        target,
+        durationMs: Math.round(performance.now() - startedAt),
+    });
+}
+
+function cancelControlTiming(control, startedAt) {
+    const pendingTiming = pendingControlTimings.get(control);
+    if (!pendingTiming || pendingTiming.startedAt !== startedAt) return;
+
+    window.clearTimeout(pendingTiming.timeoutId);
+    pendingControlTimings.delete(control);
+}
+
+function acknowledgeControlTiming(control, observedValue) {
+    const pendingTiming = pendingControlTimings.get(control);
+    if (!pendingTiming
+        || !Object.is(observedValue, pendingTiming.target)
+        || Object.is(observedValue, pendingTiming.previousValue)) {
+        return;
+    }
+
+    window.clearTimeout(pendingTiming.timeoutId);
+    pendingControlTimings.delete(control);
+    console.info(`[IoT diagnostic] sensor_data mengonfirmasi ${control}`, {
+        target: pendingTiming.target,
+        elapsedMs: Math.round(performance.now() - pendingTiming.startedAt),
+    });
+}
+
+function startDeviceCommand(type, target) {
+    const control = type === 'mode' ? 'mode' : 'pompa';
+    const timingTarget = type === 'mode' ? normalizeMode(target) : target;
+    const previousValue = type === 'mode' ? currentMode : currentPumpState;
+    const diagnosticStartedAt = startControlTiming(control, timingTarget, previousValue);
+    const command = {
+        id: ++controlCommandSequence,
+        type,
+        target,
+        baselineTimestamp: latestSensorTimestamp,
+        diagnosticStartedAt,
+        timeoutId: null,
+    };
+
+    pendingDeviceCommand = command;
+    command.timeoutId = window.setTimeout(() => {
+        if (pendingDeviceCommand?.id !== command.id) return;
+
+        const waterCouldBlockPump = command.type === 'pump'
+            && command.target === true
+            && currentWaterPercent !== null
+            && currentWaterPercent < 10;
+        const explanation = waterCouldBlockPump
+            ? ' Kemungkinan air tandon di bawah 10%, sehingga alat menolak menyalakan pompa.'
+            : '';
+
+        resolveDeviceCommand(command, 'timeout');
+        showToast(`Alat tidak merespons dalam 20 detik. Status dikembalikan ke pembacaan terakhir.${explanation}`, 'warning');
+    }, DEVICE_CONTROL_TIMEOUT_MS);
+
+    renderMode();
+    updatePumpControls();
+
+    return command;
+}
+
+function resolveDeviceCommand(command, outcome) {
+    if (pendingDeviceCommand?.id !== command.id) return false;
+
+    window.clearTimeout(command.timeoutId);
+    pendingDeviceCommand = null;
+
+    if (outcome !== 'confirmed') {
+        cancelControlTiming(
+            command.type === 'mode' ? 'mode' : 'pompa',
+            command.diagnosticStartedAt,
+        );
+    }
+
+    renderMode();
+    updatePumpControls();
+
+    if (outcome === 'confirmed') {
+        showToast('Alat mengonfirmasi.', 'success');
+    }
+
+    return true;
+}
+
+function isNewerThanPendingCommand(command, timestamp) {
+    return Boolean(
+        command?.baselineTimestamp
+        && timestamp
+        && timestamp.getTime() > command.baselineTimestamp.getTime(),
+    );
 }
 
 function normalizeSwitch(value) {
@@ -264,7 +651,9 @@ function normalizeSwitch(value) {
 
 function updatePumpControls() {
     const manualMode = currentMode === 'manual';
-    const canControl = Boolean(currentUser) && manualMode;
+    const commandPending = pendingDeviceCommand !== null;
+    const canControl = Boolean(currentUser) && manualMode && isDeviceOnline && !commandPending;
+    const pumpCommandPending = pendingDeviceCommand?.type === 'pump';
 
     if (elements.pumpControlsWrapper) {
         elements.pumpControlsWrapper.hidden = !manualMode;
@@ -276,9 +665,21 @@ function updatePumpControls() {
     if (manualMode) {
         if (elements.btnPumpOn) {
             elements.btnPumpOn.disabled = !canControl || isSendingPumpCommand || currentPumpState === true;
+            const label = elements.btnPumpOn.querySelector('span');
+            if (label) {
+                label.textContent = pumpCommandPending && pendingDeviceCommand.target === true
+                    ? 'Menunggu alat...'
+                    : 'Nyalakan Pompa';
+            }
         }
         if (elements.btnPumpOff) {
             elements.btnPumpOff.disabled = !canControl || isSendingPumpCommand || currentPumpState === false;
+            const label = elements.btnPumpOff.querySelector('span');
+            if (label) {
+                label.textContent = pumpCommandPending && pendingDeviceCommand.target === false
+                    ? 'Menunggu alat...'
+                    : 'Matikan Pompa';
+            }
         }
     } else {
         if (elements.btnPumpOn) elements.btnPumpOn.disabled = true;
@@ -286,32 +687,54 @@ function updatePumpControls() {
     }
 
     if (elements.pumpButton) {
-        elements.pumpButton.hidden = !canControl;
-        elements.pumpButton.disabled = currentPumpState === true || isSendingPumpCommand;
+        elements.pumpButton.hidden = !Boolean(currentUser) || !manualMode;
+        elements.pumpButton.disabled = !canControl || currentPumpState === true || isSendingPumpCommand;
         elements.pumpButton.querySelector('span')?.replaceChildren(
-            document.createTextNode(currentPumpState === true ? 'Pompa sudah menyala' : 'Nyalakan pompa')
+            document.createTextNode(pumpCommandPending && pendingDeviceCommand.target === true
+                ? 'Menunggu alat...'
+                : currentPumpState === true ? 'Pompa sudah menyala' : 'Nyalakan pompa')
         );
+    }
+
+    if (pendingDeviceCommand) {
+        elements.pumpDescription.textContent = 'Menunggu alat...';
+    } else if (!isDeviceOnline) {
+        elements.pumpDescription.textContent = 'Kontrol dinonaktifkan: perangkat offline.';
+    } else if (currentMode === 'automatic') {
+        elements.pumpDescription.textContent = 'Mode otomatis; alat mengabaikan perintah pompa.';
+    } else {
+        elements.pumpDescription.textContent = currentPumpState === true
+            ? 'Pompa sedang menyala.'
+            : currentPumpState === false
+                ? 'Pompa sedang tidak aktif.'
+                : 'Status pompa akan muncul setelah data perangkat diterima.';
     }
 }
 
-function updateMode(value) {
-    currentMode = normalizeMode(value);
-    const label = currentMode === 'manual'
-        ? 'Manual'
-        : currentMode === 'automatic'
-            ? 'OTOMATIS'
-            : '--';
+function renderMode() {
+    const pendingMode = pendingDeviceCommand?.type === 'mode'
+        ? pendingDeviceCommand
+        : null;
+    const displayedMode = pendingMode?.target ?? currentMode;
+    const label = getModeLabel(displayedMode);
 
     elements.modeValue.textContent = label;
     elements.pumpMode.textContent = label;
-    elements.modeIndicator.classList.toggle('mode-indicator--manual', currentMode === 'manual');
-    elements.modeIndicator.classList.toggle('mode-indicator--automatic', currentMode === 'automatic');
+    elements.modeIndicator.classList.toggle('mode-indicator--manual', displayedMode === 'manual');
+    elements.modeIndicator.classList.toggle('mode-indicator--automatic', displayedMode === 'automatic');
 
     if (elements.modeToggle) {
-        elements.modeToggle.checked = currentMode === 'manual';
+        elements.modeToggle.checked = pendingMode
+            ? pendingMode.target === 'manual'
+            : currentMode === 'manual';
+        elements.modeToggle.disabled = !isDeviceOnline || pendingDeviceCommand !== null;
     }
 
-    if (currentMode === 'manual') {
+    if (pendingMode) {
+        elements.modeDescription.textContent = 'Menunggu alat...';
+    } else if (!isDeviceOnline) {
+        elements.modeDescription.textContent = 'Perangkat offline. Kontrol mode dinonaktifkan.';
+    } else if (currentMode === 'manual') {
         elements.modeDescription.textContent = 'Kendali pompa tersedia untuk pengguna yang sudah login.';
     } else if (currentMode === 'automatic') {
         elements.modeDescription.textContent = 'Pompa dikendalikan otomatis.';
@@ -322,8 +745,17 @@ function updateMode(value) {
     updatePumpControls();
 }
 
+function updateMode(value) {
+    currentMode = normalizeMode(value);
+    renderMode();
+}
+
 function updateSensorData(data) {
     console.log('Data dari Firebase:', data);
+
+    const updatedAt = data.updated_at ?? data.timestamp ?? data.created_at;
+    latestSensorTimestamp = parseSensorTimestamp(updatedAt);
+    renderSensorFreshness();
 
     const soilMoisture = data.soilPersen ?? data.soil_moisture ?? data.soilMoisture;
     const temperature = data.suhu ?? data.temperature;
@@ -351,22 +783,40 @@ function updateSensorData(data) {
     const parsedWaterPercent = waterPercent === null || waterPercent === undefined || waterPercent === ''
         ? null
         : Number(waterPercent);
-    const hasWaterPercent = parsedWaterPercent !== null && Number.isFinite(parsedWaterPercent);
-    const waterLevel = hasWaterPercent
-        ? Math.min(100, Math.max(0, parsedWaterPercent))
+    const validWaterPercent = parsedWaterPercent !== null
+        && Number.isFinite(parsedWaterPercent)
+        && parsedWaterPercent >= 0
+        ? parsedWaterPercent
+        : null;
+
+    if (validWaterPercent !== null) {
+        const previousWaterStatus = currentWaterStatus;
+        currentWaterPercent = validWaterPercent;
+        currentWaterStatus = getWaterLevelStatus(validWaterPercent, previousWaterStatus);
+        renderWaterAlert();
+        if (previousWaterStatus !== currentWaterStatus) {
+            notifyWaterStatusChange(previousWaterStatus, currentWaterStatus, validWaterPercent);
+        }
+    }
+
+    const displayedWaterPercent = currentWaterPercent;
+    const waterLevel = displayedWaterPercent !== null
+        ? Math.min(100, Math.max(0, displayedWaterPercent))
         : 0;
 
     elements.soilValue.textContent = formatNumber(soilMoisture);
     elements.temperature.textContent = formatNumber(temperature);
     elements.airHumidity.textContent = formatNumber(airHumidity);
-    elements.waterPercent.textContent = formatNumber(waterPercent);
+    elements.waterPercent.textContent = formatNumber(displayedWaterPercent);
     elements.waterLevelFill.style.height = `${waterLevel}%`;
-    if (hasWaterPercent) {
+    if (displayedWaterPercent !== null) {
         elements.waterMeter.setAttribute('aria-valuenow', String(waterLevel));
-        elements.waterMeter.setAttribute('aria-valuetext', `${formatNumber(waterPercent)}%`);
+        elements.waterMeter.setAttribute('aria-valuetext', `${formatNumber(displayedWaterPercent)}%`);
     } else {
         elements.waterMeter.removeAttribute('aria-valuenow');
         elements.waterMeter.removeAttribute('aria-valuetext');
+        currentWaterStatus = null;
+        renderWaterAlert();
     }
 
     elements.soilNote.textContent = soilMoisture === undefined || soilMoisture === null
@@ -394,48 +844,38 @@ function updateSensorData(data) {
         elements.soilCard.classList.add(`metric-card--soil-${sensorStatus.statusClass}`);
     }
     notifyLandStatusChange(currentStatus, soilMoisture);
-    if (hasWaterPercent) {
-        const waterIsLow = parsedWaterPercent < 20;
-        if (waterIsLow && !previousWaterLow) {
-            showToast('💧 Cadangan air menipis! Segera isi ulang tandon.', 'water');
-        }
-        previousWaterLow = waterIsLow;
-    }
 
     const mode = data.mode ?? data.system_mode;
-    updateMode(mode);
-
     const pumpStatus = data.statusPompa ?? data.pump_status ?? data.pump;
-    currentPumpState = normalizeSwitch(pumpStatus);
+    const observedMode = normalizeMode(mode);
+    const observedPumpState = normalizeSwitch(pumpStatus);
+    const command = pendingDeviceCommand;
+    const snapshotIsNewerThanCommand = isNewerThanPendingCommand(command, latestSensorTimestamp);
+
+    if (!command || command.type !== 'mode' || snapshotIsNewerThanCommand) {
+        currentMode = observedMode;
+    }
+    if (!command || command.type !== 'pump' || snapshotIsNewerThanCommand) {
+        currentPumpState = observedPumpState;
+    }
+
+    if (command && snapshotIsNewerThanCommand) {
+        const observedValue = command.type === 'mode' ? observedMode : observedPumpState;
+        if (Object.is(observedValue, command.target)) {
+            acknowledgeControlTiming(
+                command.type === 'mode' ? 'mode' : 'pompa',
+                observedValue,
+            );
+            resolveDeviceCommand(command, 'confirmed');
+        }
+    }
+
+    renderMode();
     elements.pumpValue.textContent = currentPumpState === null
         ? String(pumpStatus ?? '').trim() || '--'
         : currentPumpState ? 'ON' : 'OFF';
     elements.pumpIndicator.classList.toggle('pump-indicator--on', currentPumpState === true);
-    if (currentMode === 'automatic') {
-        elements.pumpDescription.textContent = 'Pompa dikendalikan otomatis.';
-    } else {
-        elements.pumpDescription.textContent = currentPumpState === true
-            ? 'Pompa sedang menyala.'
-            : currentPumpState === false
-                ? 'Pompa sedang tidak aktif.'
-                : 'Status pompa akan muncul setelah data perangkat diterima.';
-    }
     updatePumpControls();
-
-    const updatedAt = data.updated_at ?? data.timestamp ?? data.created_at;
-    if (updatedAt && typeof updatedAt.toDate === 'function') {
-        elements.lastUpdated.textContent = new Intl.DateTimeFormat('id-ID', {
-            dateStyle: 'medium',
-            timeStyle: 'short',
-        }).format(updatedAt.toDate());
-    } else if (updatedAt instanceof Date) {
-        elements.lastUpdated.textContent = new Intl.DateTimeFormat('id-ID', {
-            dateStyle: 'medium',
-            timeStyle: 'short',
-        }).format(updatedAt);
-    } else {
-        elements.lastUpdated.textContent = 'Baru saja';
-    }
 }
 
 function resetSensorData() {
@@ -466,9 +906,17 @@ function resetSensorData() {
     elements.pumpDescription.textContent = 'Status pompa akan muncul setelah data perangkat diterima.';
     currentMode = null;
     currentPumpState = null;
-    previousStatus = null;
-    previousWaterLow = false;
-    updatePumpControls();
+    latestSensorTimestamp = null;
+    hasSensorDocument = false;
+    isDeviceOnline = false;
+    currentWaterPercent = null;
+    currentWaterStatus = null;
+    renderWaterAlert();
+    currentLandStatus = null;
+    currentLandSoilMoisture = null;
+    offlineNotificationSent = false;
+    cancelPendingLandNotification();
+    renderMode();
 }
 
 function updateAccount(user) {
@@ -609,13 +1057,7 @@ function updatePage() {
 }
 
 function formatDateTime(value) {
-    const date = value && typeof value.toDate === 'function'
-        ? value.toDate()
-        : value instanceof Date
-            ? value
-            : typeof value === 'string' || typeof value === 'number'
-                ? new Date(value)
-                : null;
+    const date = parseSensorTimestamp(value);
 
     return date && Number.isFinite(date.getTime())
         ? new Intl.DateTimeFormat('id-ID', { dateStyle: 'medium', timeStyle: 'short' }).format(date)
@@ -624,12 +1066,7 @@ function formatDateTime(value) {
 
 function getSensorTimestamp(data) {
     const value = data.updated_at ?? data.timestamp ?? data.created_at;
-    if (value && typeof value.toDate === 'function') {
-        return value.toDate();
-    }
-
-    const timestamp = value instanceof Date ? value : value ? new Date(value) : null;
-    return timestamp && Number.isFinite(timestamp.getTime()) ? timestamp : null;
+    return parseSensorTimestamp(value);
 }
 
 function createChartElement(tagName, attributes = {}, text = null) {
@@ -830,7 +1267,6 @@ function renderHistory(snapshot) {
         const temperature = data.suhu ?? data.temperature;
         const airHumidity = data.hum ?? data.air_humidity ?? data.airHumidity ?? data.humidity_air ?? data.humidity;
         const sensorStatus = getSensorStatus(soilMoisture, data.status);
-        const mode = normalizeMode(data.mode ?? data.system_mode);
         const pumpState = normalizeSwitch(data.statusPompa ?? data.pump_status ?? data.pump);
 
         appendHistoryCell(row, formatDateTime(data.updated_at ?? data.timestamp ?? data.created_at));
@@ -838,7 +1274,7 @@ function renderHistory(snapshot) {
         appendHistoryCell(row, formatNumber(temperature));
         appendHistoryCell(row, formatNumber(airHumidity));
         appendHistoryCell(row, sensorStatus.statusLabel === 'STATUS TIDAK DIKETAHUI' ? '--' : sensorStatus.statusLabel);
-        appendHistoryCell(row, mode === 'manual' ? 'Manual' : mode === 'automatic' ? 'Otomatis' : '--');
+        appendHistoryCell(row, getModeLabel(data.mode ?? data.system_mode));
         appendHistoryCell(row, pumpState === null
             ? String(data.statusPompa ?? '').trim() || '--'
             : pumpState ? 'ON' : 'OFF');
@@ -931,8 +1367,7 @@ elements.alertDismiss.addEventListener('click', () => {
 });
 
 elements.toastDismiss.addEventListener('click', dismissToast);
-elements.dangerModalDismiss.addEventListener('click', () => elements.dangerModal.close());
-elements.dangerModal.addEventListener('close', displayNextToast);
+elements.enableNotifications.addEventListener('click', () => void requestBrowserNotifications());
 
 elements.menuButton.addEventListener('click', () => {
     const isOpen = elements.sidebar.classList.toggle('sidebar--open');
@@ -1078,6 +1513,7 @@ elements.logoutButton.addEventListener('click', async () => {
 
     try {
         await firebaseModules.signOut(auth);
+        stopSensorFeed();
         showToast('Kamu sudah keluar dari akun.');
     } catch (error) {
         console.error('Firebase Authentication sign-out failed:', error);
@@ -1091,27 +1527,33 @@ elements.btnPumpOn?.addEventListener('click', async () => {
         elements.loginButton?.click();
         return;
     }
-    if (currentMode !== 'manual' || !db || currentPumpState === true || isSendingPumpCommand) return;
+    if (currentMode !== 'manual' || !db || currentPumpState === true || isSendingPumpCommand || pendingDeviceCommand) return;
+    if (!isDeviceOnline) {
+        showToast('Perangkat offline. Perintah pompa tidak dikirim.', 'warning');
+        return;
+    }
 
     isSendingPumpCommand = true;
-    updatePumpControls();
-    const span = elements.btnPumpOn.querySelector('span');
-    const originalText = span?.textContent;
-    if (span) span.textContent = 'Mengirim...';
-
+    const command = startDeviceCommand('pump', true);
     try {
         await firebaseModules.setDoc(firebaseModules.doc(db, 'device_controls', 'current'), {
             pump_command: true,
             issued_by: currentUser.email,
             updated_at: firebaseModules.serverTimestamp(),
         }, { merge: true });
-        showToast('Perintah menyalakan pompa berhasil dikirim.');
+        logControlWriteDuration('pompa', command.diagnosticStartedAt, true, true);
+        if (pendingDeviceCommand?.id === command.id) {
+            showToast('Perintah terkirim, menunggu alat...', 'warning');
+        }
     } catch (error) {
+        logControlWriteDuration('pompa', command.diagnosticStartedAt, true, false);
+        const commandWasPending = resolveDeviceCommand(command, 'failed');
         console.error('Firestore pump command on failed:', error);
-        showToast('Perintah gagal dikirim. Pastikan koneksi dan Firestore Rules sudah benar.', true);
+        if (commandWasPending) {
+            showToast('Perintah gagal dikirim. Pastikan koneksi dan Firestore Rules sudah benar.', true);
+        }
     } finally {
         isSendingPumpCommand = false;
-        if (span) span.textContent = originalText || 'Nyalakan Pompa';
         updatePumpControls();
     }
 });
@@ -1122,62 +1564,85 @@ elements.btnPumpOff?.addEventListener('click', async () => {
         elements.loginButton?.click();
         return;
     }
-    if (currentMode !== 'manual' || !db || currentPumpState === false || isSendingPumpCommand) return;
+    if (currentMode !== 'manual' || !db || currentPumpState === false || isSendingPumpCommand || pendingDeviceCommand) return;
+    if (!isDeviceOnline) {
+        showToast('Perangkat offline. Perintah pompa tidak dikirim.', 'warning');
+        return;
+    }
 
     isSendingPumpCommand = true;
-    updatePumpControls();
-    const span = elements.btnPumpOff.querySelector('span');
-    const originalText = span?.textContent;
-    if (span) span.textContent = 'Mengirim...';
-
+    const command = startDeviceCommand('pump', false);
     try {
         await firebaseModules.setDoc(firebaseModules.doc(db, 'device_controls', 'current'), {
             pump_command: false,
             issued_by: currentUser.email,
             updated_at: firebaseModules.serverTimestamp(),
         }, { merge: true });
-        showToast('Perintah mematikan pompa berhasil dikirim.');
+        logControlWriteDuration('pompa', command.diagnosticStartedAt, false, true);
+        if (pendingDeviceCommand?.id === command.id) {
+            showToast('Perintah terkirim, menunggu alat...', 'warning');
+        }
     } catch (error) {
+        logControlWriteDuration('pompa', command.diagnosticStartedAt, false, false);
+        const commandWasPending = resolveDeviceCommand(command, 'failed');
         console.error('Firestore pump command off failed:', error);
-        showToast('Perintah gagal dikirim. Pastikan koneksi dan Firestore Rules sudah benar.', true);
+        if (commandWasPending) {
+            showToast('Perintah gagal dikirim. Pastikan koneksi dan Firestore Rules sudah benar.', true);
+        }
     } finally {
         isSendingPumpCommand = false;
-        if (span) span.textContent = originalText || 'Matikan Pompa';
         updatePumpControls();
     }
 });
 
 elements.modeToggle?.addEventListener('change', async () => {
     if (!currentUser) {
-        elements.modeToggle.checked = currentMode === 'manual';
+        renderMode();
         showToast('Silakan login terlebih dahulu untuk mengubah mode penyiraman.', 'warning');
         elements.loginButton?.click();
         return;
     }
 
     if (!db || !firebaseModules) {
-        elements.modeToggle.checked = currentMode === 'manual';
+        renderMode();
         showToast('Koneksi Firebase belum tersedia.', 'error');
         return;
     }
 
-    elements.modeToggle.disabled = true;
+    if (pendingDeviceCommand) {
+        renderMode();
+        return;
+    }
+    if (!isDeviceOnline) {
+        renderMode();
+        showToast('Perangkat offline. Perintah mode tidak dikirim.', 'warning');
+        return;
+    }
+
     const targetMode = elements.modeToggle.checked ? 'MANUAL' : 'OTOMATIS';
+    const command = startDeviceCommand('mode', normalizeMode(targetMode));
 
     try {
         await firebaseModules.setDoc(firebaseModules.doc(db, 'device_controls', 'current'), {
             mode_command: targetMode,
+            pump_command: false,
             issued_by: currentUser.email,
             updated_at: firebaseModules.serverTimestamp(),
         }, { merge: true });
 
-        showToast('Perintah ubah mode berhasil dikirim.');
+        logControlWriteDuration('mode', command.diagnosticStartedAt, targetMode, true);
+        if (pendingDeviceCommand?.id === command.id) {
+            showToast('Perintah terkirim, menunggu alat...', 'warning');
+        }
     } catch (error) {
+        logControlWriteDuration('mode', command.diagnosticStartedAt, targetMode, false);
+        const commandWasPending = resolveDeviceCommand(command, 'failed');
         console.error('Firestore mode command failed:', error);
-        elements.modeToggle.checked = currentMode === 'manual';
-        showToast('Perintah ubah mode gagal dikirim. Periksa koneksi dan Firestore Rules.', true);
+        if (commandWasPending) {
+            showToast('Perintah ubah mode gagal dikirim. Periksa koneksi dan Firestore Rules.', true);
+        }
     } finally {
-        elements.modeToggle.disabled = false;
+        renderMode();
     }
 });
 
@@ -1218,6 +1683,7 @@ if (requiredConfig.some((value) => !value)) {
 
             firebaseModules.onAuthStateChanged(auth, async (user) => {
                 if (!user) {
+                    stopSensorFeed();
                     updateAccount(null);
                     window.location.replace('/');
                     return;
@@ -1242,24 +1708,29 @@ if (requiredConfig.some((value) => !value)) {
                 window.location.replace('/');
             });
 
-            firebaseModules.onSnapshot(firebaseModules.doc(db, 'sensor_data', 'current'), (snapshot) => {
+            stopSensorListener = firebaseModules.onSnapshot(firebaseModules.doc(db, 'sensor_data', 'current'), (snapshot) => {
                 if (!snapshot.exists()) {
+                    sensorListenerFailed = false;
                     setConnection('Menunggu data ESP32', 'waiting');
                     setDeviceConnected(false);
                     resetSensorData();
                     return;
                 }
 
+                sensorListenerFailed = false;
+                hasSensorDocument = true;
                 updateSensorData(snapshot.data());
-                setConnection('Terhubung · Live', 'online');
-                setDeviceConnected(true);
                 elements.alert.hidden = true;
             }, (error) => {
+                sensorListenerFailed = true;
+                isDeviceOnline = false;
                 console.error('Firestore sensor listener failed:', error);
                 setConnection('Gagal membaca data', 'error');
-                setDeviceConnected(false);
+                setDeviceConnected(false, 'Gagal membaca data');
+                renderMode();
                 showAlert('Data sensor tidak dapat dibaca. Periksa koneksi internet serta Firestore Rules untuk sensor_data/current.');
             });
+            sensorFreshnessInterval = window.setInterval(renderSensorFreshness, 1000);
 
             if (currentPage === 'history') {
                 void loadHistory();

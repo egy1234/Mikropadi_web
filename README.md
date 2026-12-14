@@ -71,7 +71,7 @@ In another terminal:
 npm run dev
 ```
 
-In the Firebase Console, enable Email/Password under Authentication and create a Firestore document at `sensor_data/current`. The farmer dashboard reads `soil_moisture`, `temperature`, `air_humidity`, `status`, `mode`, and `pump_status`; `updated_at` may be a Firestore timestamp. Supported status values are `AMAN`, `WASPADA`, `KERING`, and `ERROR`; `mode` is `Otomatis`/`Automatic` or `Manual`.
+In the Firebase Console, enable Email/Password under Authentication and create a Firestore document at `sensor_data/current`. The farmer dashboard reads `soil_moisture`, `temperature`, `air_humidity`, `status`, `mode`, and `pump_status`. The ESP32 contract stores `updated_at` as a UTC ISO-8601 string (for example, `2026-12-07T15:48:37Z`), and uses uppercase `AMAN`, `WASPADA`, or `KERING` status values and uppercase `OTOMATIS` or `MANUAL` mode values.
 
 The admin dashboard requires a trusted Firebase custom claim (`admin: true`); assign it only through a trusted server or the Firebase Admin SDK. The role switch on the sign-in screen checks this claim, and the admin dashboard sends non-admin accounts back to the farmer dashboard. These browser redirects are for navigation only: configure Firestore Security Rules to enforce which users and devices may read or write `sensor_data/current` and `device_controls/current`. Never enable public write access.
 

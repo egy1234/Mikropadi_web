@@ -4,6 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="theme-color" content="#153b2a">
+    <link rel="icon" type="image/png" href="{{ asset('padi_mikro.png') }}">
     <title>Dashboard Admin | PADI-MIKRO</title>
     <meta name="description" content="Panel admin untuk memantau perangkat dan sistem PADI-MIKRO.">
     @fonts
@@ -15,7 +16,7 @@
         <header class="admin-topbar">
             <a class="admin-brand" href="{{ route('admin.dashboard') }}" aria-label="PADI-MIKRO Admin">
                 <span class="admin-brand-mark" aria-hidden="true">
-                    <i class="bi bi-flower1" aria-hidden="true"></i>
+                    <img src="{{ asset('padi_mikro.png') }}" alt="" class="size-7 object-contain">
                 </span>
                 <span><strong>PADI-MIKRO</strong><small>PANEL ADMIN</small></span>
             </a>
@@ -151,6 +152,10 @@
                 <p class="admin-settings-note" id="admin-settings-note" role="status">Memeriksa akses Admin dan memuat parameter perangkat...</p>
                 <form class="admin-settings-form" id="admin-settings-form" hidden>
                     <p class="admin-settings-description">Atur ambang kelembapan dan durasi pompa yang digunakan oleh perangkat.</p>
+                    <div class="flex items-start gap-3 rounded-xl border border-sky-200 bg-sky-50 px-4 py-3 text-xs text-sky-800" role="note">
+                        <i class="bi bi-info-circle-fill mt-0.5 text-sm text-sky-600" aria-hidden="true"></i>
+                        <span>Perubahan akan disinkronkan ke perangkat ESP32 secara otomatis dalam waktu maksimal 6 jam atau saat perangkat di-restart.</span>
+                    </div>
                     <div class="settings-fields">
                         <label class="settings-field" for="admin-threshold-aman">
                             <span>Ambang AMAN (%)</span>
@@ -166,12 +171,18 @@
                         </label>
                         <label class="settings-field" for="admin-pump-duration">
                             <span>Durasi pompa (detik)</span>
-                            <input class="form-input" id="admin-pump-duration" name="pump_duration_seconds" type="number" min="1" step="1" required>
+                            <input class="form-input" id="admin-pump-duration" name="pump_duration_seconds" type="number" min="10" max="60" step="1" required>
                         </label>
                     </div>
                     <div class="admin-settings-actions">
                         <span>Pastikan parameter sesuai dengan firmware ESP32.</span>
-                        <button class="button button--primary" id="admin-settings-save" type="submit">Simpan pengaturan</button>
+                        <div class="flex flex-wrap items-center gap-3">
+                            <button class="button inline-flex items-center gap-2 rounded-xl border border-red-200 bg-red-600 px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-red-700" id="admin-settings-reset" type="button">
+                                <i class="bi bi-arrow-counterclockwise" aria-hidden="true"></i>
+                                <span>Reset ke Standar Pabrik</span>
+                            </button>
+                            <button class="button button--primary" id="admin-settings-save" type="submit">Simpan pengaturan</button>
+                        </div>
                     </div>
                 </form>
             </section>
@@ -248,6 +259,44 @@
         </div>
     </div>
 
+    <!-- Modal Konfirmasi Reset Pengaturan -->
+    <div
+        class="fixed inset-0 z-[100] hidden items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm"
+        id="reset-confirmation-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="reset-modal-title"
+        aria-describedby="reset-modal-desc"
+        hidden
+    >
+        <div class="w-full max-w-sm rounded-2xl bg-white p-6 text-center shadow-2xl animate-[success-zoom-in_.2s_ease-out]">
+            <div class="mx-auto mb-4 grid size-14 place-items-center rounded-full bg-amber-100 text-amber-600">
+                <i class="bi bi-exclamation-triangle text-3xl" aria-hidden="true"></i>
+            </div>
+            <h3 class="mb-2 text-xl font-bold text-slate-900" id="reset-modal-title">Reset ke Standar Pabrik?</h3>
+            <p class="mb-6 text-sm leading-relaxed text-slate-600" id="reset-modal-desc">
+                Apakah Anda yakin ingin mengembalikan ke setelan awal? Nilai akan diatur ke <span class="font-semibold text-slate-900">Kering 35%, Waspada 60%, Aman 80%, Durasi 10 detik</span>.
+            </p>
+            <div class="grid grid-cols-2 gap-3">
+                <button
+                    class="w-full rounded-xl bg-slate-100 px-4 py-2.5 text-sm font-medium text-slate-700 transition hover:bg-slate-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-400"
+                    id="cancel-reset-btn"
+                    type="button"
+                >
+                    Batal
+                </button>
+                <button
+                    class="w-full rounded-xl bg-red-600 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-red-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-600 flex items-center justify-center gap-1.5"
+                    id="confirm-reset-btn"
+                    type="button"
+                >
+                    <i class="bi bi-arrow-counterclockwise" aria-hidden="true"></i>
+                    <span>Ya, Reset</span>
+                </button>
+            </div>
+        </div>
+    </div>
+
     <!-- Toast Notifikasi Admin -->
     <div class="toast" id="toast" role="status" aria-live="polite" hidden>
         <span class="toast-icon" id="toast-icon" aria-hidden="true">
@@ -263,7 +312,6 @@
     <div
         class="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm"
         id="custom-success-modal"
-        data-login-url="{{ route('login') }}"
         role="dialog"
         aria-modal="true"
         aria-labelledby="custom-success-title"

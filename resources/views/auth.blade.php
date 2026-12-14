@@ -4,6 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="theme-color" content="#1F4B2C">
+    <link rel="icon" type="image/png" href="{{ asset('padi_mikro.png') }}">
     <title>Masuk | PADI-MIKRO</title>
     <meta name="description" content="Masuk untuk mengelola lahan dengan PADI-MIKRO.">
     @fonts
@@ -14,7 +15,7 @@
     <div class="splash-screen" id="splash-screen" aria-hidden="true">
         <div class="splash-content">
             <span class="splash-logo">
-                <i class="bi bi-flower1" aria-hidden="true"></i>
+                <img src="{{ asset('padi_mikro.png') }}" alt="">
             </span>
             <strong>PADI-MIKRO</strong>
             <span class="splash-tagline">Teknologi cerdas untuk pertanian berkelanjutan</span>
@@ -55,7 +56,7 @@
                 <!-- Header Brand Sisi Kiri -->
                 <div class="relative z-10">
                     <div class="inline-flex items-center gap-2.5 rounded-full bg-white/20 px-3.5 py-1.5 backdrop-blur-md border border-white/30 text-xs font-semibold text-white shadow-sm">
-                        <i class="bi bi-flower1 text-base text-[#C3E956]"></i>
+                        <img src="{{ asset('padi_mikro.png') }}" alt="" class="size-4 object-contain">
                         <span>PADI-MIKRO Smart Farming</span>
                     </div>
                 </div>
@@ -90,7 +91,7 @@
                 <div class="mb-5">
                     <div class="flex items-center justify-between mb-2 lg:hidden">
                         <span class="inline-flex items-center gap-2 text-xs font-bold text-[#1F4B2C]">
-                            <i class="bi bi-flower1 text-[#4D7111]"></i> PADI-MIKRO
+                            <img src="{{ asset('padi_mikro.png') }}" alt="" class="size-4 object-contain"> PADI-MIKRO
                         </span>
                     </div>
                     <h1 class="text-2xl sm:text-3xl font-extrabold text-[#1F4B2C] tracking-tight" id="auth-title">

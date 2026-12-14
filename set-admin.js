@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { cert, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 
-const uid = 'GDBtastuAwVvrBt83TZ90FmXtWX2';
+const targetEmail = 'admin@mikropadi.com';
 
 async function setAdminClaim() {
     try {
@@ -11,14 +11,14 @@ async function setAdminClaim() {
         const serviceAccount = JSON.parse(await readFile(serviceAccountPath, 'utf8'));
         const app = initializeApp({ credential: cert(serviceAccount) });
         const auth = getAuth(app);
-        const user = await auth.getUser(uid);
+        const user = await auth.getUserByEmail(targetEmail);
 
-        await auth.setCustomUserClaims(uid, {
+        await auth.setCustomUserClaims(user.uid, {
             ...user.customClaims,
             admin: true,
         });
 
-        console.log(`Berhasil memberikan custom claim admin=true ke UID ${uid}.`);
+        console.log(`Berhasil memberikan custom claim admin=true ke ${targetEmail} (UID: ${user.uid}).`);
     } catch (error) {
         console.error('Gagal memberikan custom claim Admin:', error);
         process.exitCode = 1;

@@ -1,4 +1,9 @@
 import { firebaseConfig } from './firebase-config';
+import {
+    getModeLabel,
+    parseSensorTimestamp,
+    SENSOR_OFFLINE_THRESHOLD_MS,
+} from './sensor-data';
 
 const elements = {
     avatar: document.querySelector('#admin-avatar'),
@@ -27,6 +32,7 @@ const elements = {
     pumpDuration: document.querySelector('#admin-pump-duration'),
     settingsForm: document.querySelector('#admin-settings-form'),
     settingsNote: document.querySelector('#admin-settings-note'),
+    settingsReset: document.querySelector('#admin-settings-reset'),
     settingsSave: document.querySelector('#admin-settings-save'),
     soil: document.querySelector('#admin-soil-value'),
     status: document.querySelector('#admin-status'),
@@ -47,6 +53,9 @@ const elements = {
     deletePetaniName: document.querySelector('#delete-petani-name'),
     cancelDeleteBtn: document.querySelector('#cancel-delete-btn'),
     confirmDeleteBtn: document.querySelector('#confirm-delete-btn'),
+    resetModal: document.querySelector('#reset-confirmation-modal'),
+    cancelResetBtn: document.querySelector('#cancel-reset-btn'),
+    confirmResetBtn: document.querySelector('#confirm-reset-btn'),
     toast: document.querySelector('#toast'),
     toastIcon: document.querySelector('#toast-icon'),
     toastMessage: document.querySelector('#toast-message'),
@@ -56,6 +65,10 @@ const elements = {
 let userToDeleteId = null;
 let userToDeleteName = '';
 let toastTimeout = null;
+let latestSensorTimestamp = null;
+let hasSensorDocument = false;
+let sensorListenerFailed = false;
+let sensorFreshnessInterval = null;
 
 function showToast(message, type = 'success') {
     if (!elements.toast) return;
@@ -99,18 +112,38 @@ function closeDeleteModal() {
     userToDeleteName = '';
 }
 
-function setStatus(message, state = 'waiting') {
+function openResetModal() {
+    if (elements.resetModal) {
+        elements.resetModal.hidden = false;
+        elements.resetModal.classList.remove('hidden');
+        elements.resetModal.style.display = 'flex';
+    }
+    elements.cancelResetBtn?.focus();
+}
+
+function closeResetModal() {
+    if (elements.resetModal) {
+        elements.resetModal.hidden = true;
+        elements.resetModal.classList.add('hidden');
+        elements.resetModal.style.display = 'none';
+    }
+}
+
+function setStatus(message, state = 'waiting', deviceStatusLabel = null, connectionLabel = null) {
+    const defaultDeviceStatus = state === 'online'
+        ? 'Terhubung'
+        : state === 'error'
+            ? 'Perlu perhatian'
+            : 'Menunggu';
+
     elements.statusLabel.textContent = message;
     elements.status.classList.toggle('admin-status-banner--online', state === 'online');
     elements.status.classList.toggle('admin-status-banner--error', state === 'error');
     elements.statusIndicator.className = `admin-status-indicator admin-status-indicator--${state}`;
     elements.deviceState.classList.toggle('admin-device-state--online', state === 'online');
-    elements.deviceState.lastChild.textContent = state === 'online'
-        ? ' Terhubung'
-        : state === 'error'
-            ? ' Perlu perhatian'
-            : ' Menunggu';
-    elements.connectionValue.textContent = state === 'online' ? 'Terhubung' : state === 'error' ? 'Periksa akses' : 'Menunggu';
+    elements.deviceState.lastChild.textContent = ` ${deviceStatusLabel ?? defaultDeviceStatus}`;
+    elements.connectionValue.textContent = connectionLabel
+        ?? (state === 'online' ? 'Terhubung' : state === 'error' ? 'Periksa akses' : 'Menunggu');
 }
 
 function formatNumber(value) {
@@ -126,17 +159,13 @@ function updateSensorData(data) {
     const airHumidity = data.hum ?? data.air_humidity ?? data.airHumidity ?? data.humidity_air ?? data.humidity;
     const temperature = data.suhu ?? data.temperature;
     const status = String(data.statusLahan ?? data.status ?? '').trim().toUpperCase();
-    const mode = String(data.mode ?? data.system_mode ?? '').trim().toUpperCase();
     const updatedAt = data.updated_at ?? data.timestamp ?? data.created_at;
+    latestSensorTimestamp = parseSensorTimestamp(updatedAt);
 
     elements.soil.textContent = formatNumber(soilMoisture);
     elements.temperature.textContent = formatNumber(temperature);
     elements.humidity.textContent = formatNumber(airHumidity);
-    elements.mode.textContent = ['MANUAL', 'MANUAL MODE'].includes(mode)
-        ? 'Manual'
-        : ['AUTO', 'AUTOMATIC', 'OTOMATIS', 'AUTO MODE'].includes(mode)
-            ? 'Otomatis'
-            : '--';
+    elements.mode.textContent = getModeLabel(data.mode ?? data.system_mode);
 
     const conditionLabels = {
         AMAN: ['Aman', 'Kondisi lahan berada dalam rentang aman.'],
@@ -149,19 +178,38 @@ function updateSensorData(data) {
     elements.condition.textContent = conditionLabel;
     elements.condition.className = `admin-condition-chip admin-condition-chip--${status.toLowerCase() || 'waiting'}`;
     elements.conditionNote.textContent = conditionNote;
-    setStatus('Node ESP32 terhubung dan mengirim data.', 'online');
+    renderSensorFreshness();
+}
 
-    const date = updatedAt && typeof updatedAt.toDate === 'function'
-        ? updatedAt.toDate()
-        : updatedAt instanceof Date
-            ? updatedAt
-            : null;
-    const formattedDate = date
-        ? new Intl.DateTimeFormat('id-ID', { dateStyle: 'medium', timeStyle: 'short' }).format(date)
-        : 'Baru saja';
+function renderSensorFreshness() {
+    if (sensorListenerFailed || !hasSensorDocument) return;
 
-    elements.updatedAt.textContent = `Data diperbarui ${formattedDate}`;
-    elements.footerUpdated.textContent = formattedDate;
+    if (!latestSensorTimestamp) {
+        setStatus('Waktu data sensor tidak tersedia.', 'waiting', 'Waktu tidak tersedia', 'Tidak diketahui');
+        elements.updatedAt.textContent = 'Waktu data tidak tersedia';
+        elements.footerUpdated.textContent = 'Waktu data tidak tersedia';
+        return;
+    }
+
+    const ageMs = Date.now() - latestSensorTimestamp.getTime();
+    const ageSeconds = Math.max(0, Math.floor(ageMs / 1000));
+    const isOnline = ageMs <= SENSOR_OFFLINE_THRESHOLD_MS;
+    const formattedDate = new Intl.DateTimeFormat('id-ID', {
+        dateStyle: 'medium',
+        timeStyle: 'short',
+    }).format(latestSensorTimestamp);
+
+    if (isOnline) {
+        setStatus('Node ESP32 terhubung dan mengirim data.', 'online');
+        elements.updatedAt.textContent = `Data diperbarui ${formattedDate}`;
+        elements.footerUpdated.textContent = formattedDate;
+        return;
+    }
+
+    const lastSeen = `Data terakhir ${ageSeconds} detik lalu`;
+    setStatus(`Node ESP32 offline. ${lastSeen}.`, 'waiting', `Offline · ${ageSeconds} detik lalu`, 'Offline');
+    elements.updatedAt.textContent = lastSeen;
+    elements.footerUpdated.textContent = lastSeen;
 }
 
 elements.logout.addEventListener('click', async () => {
@@ -181,32 +229,29 @@ elements.logout.addEventListener('click', async () => {
     }
 });
 
-elements.settingsForm.addEventListener('submit', async (event) => {
-    event.preventDefault();
+const DEFAULT_DEVICE_SETTINGS = {
+    thresholds: {
+        aman: 80,
+        waspada: 60,
+        kering: 35,
+    },
+    pumpDurationSeconds: 10,
+};
 
+function showSettingsError(message) {
+    elements.settingsNote.textContent = message;
+    elements.settingsNote.hidden = false;
+    showToast(message, 'error');
+}
+
+async function saveDeviceSettings(thresholds, pumpDurationSeconds, successMessage) {
     if (!auth?.currentUser || !firebaseModules) {
-        elements.settingsNote.textContent = 'Sesi Admin tidak tersedia. Silakan masuk kembali.';
-        elements.settingsNote.hidden = false;
-        return;
-    }
-
-    const thresholds = {
-        aman: elements.thresholdAman.valueAsNumber,
-        waspada: elements.thresholdWaspada.valueAsNumber,
-        kering: elements.thresholdKering.valueAsNumber,
-    };
-    const pumpDurationSeconds = elements.pumpDuration.valueAsNumber;
-
-    if (Object.values(thresholds).some((value) => !Number.isFinite(value) || value < 0 || value > 100)
-        || !Number.isSafeInteger(pumpDurationSeconds)
-        || pumpDurationSeconds < 1) {
-        elements.settingsNote.textContent = 'Isi ambang batas 0–100% dan durasi pompa berupa bilangan detik positif.';
-        elements.settingsNote.hidden = false;
-        return;
+        showSettingsError('Sesi Admin tidak tersedia. Silakan masuk kembali.');
+        return false;
     }
 
     elements.settingsSave.disabled = true;
-    elements.settingsSave.textContent = 'Menyimpan...';
+    if (elements.settingsReset) elements.settingsReset.disabled = true;
 
     try {
         const user = auth.currentUser;
@@ -214,9 +259,8 @@ elements.settingsForm.addEventListener('submit', async (event) => {
 
         if (tokenResult.claims.admin !== true) {
             elements.settingsForm.hidden = true;
-            elements.settingsNote.textContent = 'Hak Admin tidak aktif. Pengaturan tidak disimpan.';
-            elements.settingsNote.hidden = false;
-            return;
+            showSettingsError('Hak Admin tidak aktif. Pengaturan tidak disimpan.');
+            return false;
         }
 
         await firebaseModules.setDoc(
@@ -235,15 +279,93 @@ elements.settingsForm.addEventListener('submit', async (event) => {
             },
             { merge: true },
         );
-        elements.settingsNote.textContent = 'Pengaturan perangkat berhasil disimpan.';
+
+        elements.settingsNote.textContent = successMessage;
         elements.settingsNote.hidden = false;
+        showToast(successMessage, 'success');
+        return true;
     } catch (error) {
         console.error('Firestore device settings write failed:', error);
-        elements.settingsNote.textContent = 'Pengaturan gagal disimpan. Periksa koneksi dan Firestore Rules.';
-        elements.settingsNote.hidden = false;
+        showSettingsError('Pengaturan gagal disimpan. Periksa koneksi dan Firestore Rules.');
+        return false;
     } finally {
         elements.settingsSave.disabled = false;
-        elements.settingsSave.textContent = 'Simpan pengaturan';
+        if (elements.settingsReset) elements.settingsReset.disabled = false;
+    }
+}
+
+elements.settingsForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+
+    const thresholds = {
+        aman: elements.thresholdAman.valueAsNumber,
+        waspada: elements.thresholdWaspada.valueAsNumber,
+        kering: elements.thresholdKering.valueAsNumber,
+    };
+    const pumpDurationSeconds = elements.pumpDuration.valueAsNumber;
+
+    // Validasi rentang nilai kelembapan tanah (0-100%)
+    if (Object.values(thresholds).some((value) => !Number.isFinite(value) || value < 0 || value > 100)) {
+        showSettingsError('Validasi Gagal: Nilai ambang batas kelembapan tanah harus berada di antara 0% hingga 100%.');
+        return;
+    }
+
+    // Validasi urutan ketat: Kering < Waspada < Aman
+    if (!(thresholds.kering < thresholds.waspada && thresholds.waspada < thresholds.aman)) {
+        showSettingsError('Validasi Gagal: Nilai Kering harus lebih kecil dari Waspada, dan Waspada harus lebih kecil dari Aman');
+        return;
+    }
+
+    // Validasi durasi nyala pompa: 10 hingga 60 detik
+    if (!Number.isSafeInteger(pumpDurationSeconds) || pumpDurationSeconds < 10 || pumpDurationSeconds > 60) {
+        showSettingsError('Validasi Gagal: Durasi pompa harus berupa bilangan bulat antara 10 dan 60 detik.');
+        return;
+    }
+
+    elements.settingsSave.textContent = 'Menyimpan...';
+    await saveDeviceSettings(thresholds, pumpDurationSeconds, 'Pengaturan perangkat berhasil disimpan.');
+    elements.settingsSave.textContent = 'Simpan pengaturan';
+});
+
+elements.settingsReset?.addEventListener('click', () => {
+    openResetModal();
+});
+
+elements.cancelResetBtn?.addEventListener('click', () => {
+    closeResetModal();
+});
+
+elements.resetModal?.addEventListener('click', (event) => {
+    if (event.target === elements.resetModal && !elements.confirmResetBtn?.disabled) {
+        closeResetModal();
+    }
+});
+
+elements.confirmResetBtn?.addEventListener('click', async () => {
+    const confirmLabel = elements.confirmResetBtn.querySelector('span');
+    elements.confirmResetBtn.disabled = true;
+    if (elements.cancelResetBtn) elements.cancelResetBtn.disabled = true;
+    if (confirmLabel) confirmLabel.textContent = 'Mereset...';
+
+    try {
+        const { thresholds, pumpDurationSeconds } = DEFAULT_DEVICE_SETTINGS;
+        const saved = await saveDeviceSettings(
+            thresholds,
+            pumpDurationSeconds,
+            'Pengaturan berhasil dikembalikan ke standar pabrik.',
+        );
+
+        if (saved) {
+            elements.thresholdKering.value = String(thresholds.kering);
+            elements.thresholdWaspada.value = String(thresholds.waspada);
+            elements.thresholdAman.value = String(thresholds.aman);
+            elements.pumpDuration.value = String(pumpDurationSeconds);
+        }
+        closeResetModal();
+    } finally {
+        elements.confirmResetBtn.disabled = false;
+        if (elements.cancelResetBtn) elements.cancelResetBtn.disabled = false;
+        if (confirmLabel) confirmLabel.textContent = 'Ya, Reset';
     }
 });
 
@@ -256,12 +378,20 @@ const requiredConfig = [
 
 let auth = null;
 let db = null;
+let firebaseAppSdk = null;
 let firebaseModules = null;
 let stopSensorListener = null;
 let stopFarmerListener = null;
 let settingsLoaded = false;
 let settingsLoading = false;
 let isCreatingFarmer = false;
+
+function getFarmerAuth() {
+    const secondaryApp = firebaseAppSdk.getApps().find((firebaseApp) => firebaseApp.name === 'sekunder')
+        ?? firebaseAppSdk.initializeApp(firebaseConfig, 'sekunder');
+
+    return firebaseModules.getAuth(secondaryApp);
+}
 
 function renderFarmerList(snapshot) {
     elements.farmerTableBody.replaceChildren();
@@ -354,11 +484,13 @@ function closeFarmerDialog() {
 function finishFarmerCreation(message) {
     closeFarmerDialog();
     setFarmerFormBusy(false);
+    isCreatingFarmer = false;
     showSuccessModal(message);
 }
 
 elements.addFarmer.addEventListener('click', () => {
     elements.addFarmerForm.reset();
+    setFarmerFormBusy(false);
     elements.farmerFeedback.hidden = true;
     elements.farmerFeedback.textContent = '';
     elements.farmerDialog.showModal();
@@ -368,8 +500,8 @@ elements.addFarmer.addEventListener('click', () => {
 elements.farmerCancel.addEventListener('click', closeFarmerDialog);
 elements.farmerClose.addEventListener('click', closeFarmerDialog);
 elements.successContinue.addEventListener('click', () => {
-    isCreatingFarmer = false;
-    window.location.assign(elements.successModal.dataset.loginUrl);
+    elements.successModal.hidden = true;
+    elements.successModal.style.display = 'none';
 });
 
 elements.farmerTableBody.addEventListener('click', async (event) => {
@@ -459,7 +591,7 @@ elements.addFarmerForm.addEventListener('submit', async (event) => {
         return;
     }
 
-    if (!auth?.currentUser || !firebaseModules || !db) {
+    if (!auth?.currentUser || !firebaseAppSdk || !firebaseModules || !db) {
         showFarmerFeedback('Sesi Admin tidak tersedia. Silakan login kembali.');
         return;
     }
@@ -469,6 +601,8 @@ elements.addFarmerForm.addEventListener('submit', async (event) => {
     const password = elements.farmerPassword.value;
     let accountCreated = false;
     let profileSaved = false;
+    let farmerAuth = null;
+    let farmerAuthSignedOut = false;
 
     isCreatingFarmer = true;
     elements.farmerFeedback.hidden = true;
@@ -481,8 +615,16 @@ elements.addFarmerForm.addEventListener('submit', async (event) => {
             throw new Error('admin/unauthorized');
         }
 
-        const credentials = await firebaseModules.createUserWithEmailAndPassword(auth, email, password);
+        farmerAuth = getFarmerAuth();
+        const credentials = await firebaseModules.createUserWithEmailAndPassword(farmerAuth, email, password);
         accountCreated = true;
+
+        try {
+            await firebaseModules.signOut(farmerAuth);
+            farmerAuthSignedOut = true;
+        } catch (signOutError) {
+            console.error('Firebase sign-out for the secondary farmer auth failed:', signOutError);
+        }
 
         await firebaseModules.setDoc(
             firebaseModules.doc(db, 'users', credentials.user.uid),
@@ -495,21 +637,34 @@ elements.addFarmerForm.addEventListener('submit', async (event) => {
         );
         profileSaved = true;
 
-        await firebaseModules.signOut(auth);
-        finishFarmerCreation('Akun Petani berhasil dibuat. Karena alasan keamanan, Admin telah ter-logout. Silakan login kembali sebagai Admin.');
+        finishFarmerCreation(farmerAuthSignedOut
+            ? 'Akun Petani berhasil dibuat. Sesi Admin tetap aktif.'
+            : 'Akun dan profil Petani berhasil dibuat, tetapi sesi Auth sekunder gagal ditutup. Sesi Admin tetap aktif.');
     } catch (error) {
         console.error('Admin farmer account creation failed:', error);
 
         if (accountCreated) {
             try {
-                await firebaseModules.signOut(auth);
+                if (farmerAuth?.currentUser) {
+                    await firebaseModules.signOut(farmerAuth);
+                }
+                farmerAuthSignedOut = true;
             } catch (signOutError) {
                 console.error('Firebase sign-out after farmer creation failed:', signOutError);
             }
 
-            finishFarmerCreation(profileSaved
-                ? 'Akun Petani berhasil dibuat, tetapi Admin gagal logout. Silakan periksa sesi dan login ulang.'
-                : 'Akun Firebase berhasil dibuat, tetapi data petani gagal disimpan. Periksa Firestore Rules dan hubungi pengelola.');
+            if (profileSaved) {
+                finishFarmerCreation(farmerAuthSignedOut
+                    ? 'Akun Petani berhasil dibuat. Sesi Admin tetap aktif.'
+                    : 'Akun dan profil Petani berhasil dibuat, tetapi sesi Auth sekunder belum dapat ditutup. Sesi Admin tetap aktif.');
+                return;
+            }
+
+            isCreatingFarmer = false;
+            setFarmerFormBusy(false);
+            elements.farmerSubmit.disabled = true;
+            elements.farmerSubmit.textContent = 'Profil belum tersimpan';
+            showFarmerFeedback(`Akun Firebase untuk ${email} sudah dibuat, tetapi profilnya gagal disimpan ke Firestore. Akun belum akan muncul di daftar Petani. Periksa Firestore Rules atau hubungi pengelola; jangan mencoba membuat akun dengan email ini lagi.`);
             return;
         }
 
@@ -580,6 +735,7 @@ if (requiredConfig.some((value) => !value)) {
                 import('firebase/auth'),
                 import('firebase/firestore'),
             ]);
+            firebaseAppSdk = appSdk;
             const app = appSdk.initializeApp(firebaseConfig);
             firebaseModules = { ...authSdk, ...firestoreSdk };
             auth = firebaseModules.getAuth(app);
@@ -612,6 +768,9 @@ if (requiredConfig.some((value) => !value)) {
                         firebaseModules.doc(db, 'sensor_data', 'current'),
                         (snapshot) => {
                             if (!snapshot.exists()) {
+                                sensorListenerFailed = false;
+                                hasSensorDocument = false;
+                                latestSensorTimestamp = null;
                                 setStatus('Menunggu pembacaan pertama dari ESP32.', 'waiting');
                                 elements.condition.textContent = 'Menunggu data';
                                 elements.conditionNote.textContent = 'Belum ada data sensor yang diterima.';
@@ -621,13 +780,19 @@ if (requiredConfig.some((value) => !value)) {
                                 return;
                             }
 
+                            sensorListenerFailed = false;
+                            hasSensorDocument = true;
                             updateSensorData(snapshot.data());
                         },
                         (error) => {
+                            sensorListenerFailed = true;
                             console.error('Firestore sensor data read failed:', error);
                             setStatus('Data sensor tidak dapat dimuat. Periksa Firestore Rules.', 'error');
                         },
                     );
+                    if (sensorFreshnessInterval === null) {
+                        sensorFreshnessInterval = window.setInterval(renderSensorFreshness, 1000);
+                    }
                     void loadAdminSettings(db, user);
                 } catch (error) {
                     console.error('Firebase Authentication admin check failed:', error);
