@@ -294,10 +294,6 @@
                     <span><span class="footer-leaf" aria-hidden="true"><i class="bi bi-flower1"></i></span> Menumbuhkan pertanian yang lebih cerdas.</span>
                     <span>Data diperbarui: <strong id="last-updated">Belum ada data</strong></span>
                 </footer>
-                <footer class="dashboard-footer" data-dashboard-section="dashboard" aria-label="Footer dashboard">
-                    <span><span class="footer-leaf" aria-hidden="true"><i class="bi bi-flower1"></i></span> Menumbuhkan pertanian yang lebih cerdas.</span>
-                    <span>Data diperbarui: <strong id="last-updated">Belum ada data</strong></span>
-                </footer>
             </div>
 
             <div class="dashboard-content" id="history" data-page-view="history" hidden>

@@ -2,9 +2,8 @@
 
 use Illuminate\Support\Facades\Route;
 
-Route::view('/', 'welcome')->name('home');
-
-Route::view('/login', 'auth')->name('login');
+Route::view('/', 'auth')->name('login');
+Route::redirect('/login', '/');
 
 Route::view('/petani', 'dashboard')->name('farmer.dashboard');
 
